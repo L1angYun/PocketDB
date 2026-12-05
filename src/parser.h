@@ -30,20 +30,33 @@
 
 #define MAX_TOKENS 128  /* 一条命令最多切出的 token 个数 */
 
-/* 词法单元的种类 */
+/*
+ * 词法单元的种类。
+ * 注意：不能叫 TokenType —— windows.h 里已经有同名的东西，
+ *       哪个文件同时包含两个头文件就会编译失败，所以改名为 TokenKind。
+ */
 typedef enum {
     TOK_WORD,     /* 关键字或名字，如 select、user、math */
     TOK_NUMBER,   /* 数字，如 90、-3、92.5 */
     TOK_STRING,   /* 单引号字符串，text 中不含引号 */
     TOK_SYMBOL,   /* 符号：( ) , * = != <> < > <= >= */
     TOK_END       /* 结束标记，放在 token 序列最后，方便判断 */
-} TokenType;
+} TokenKind;
 
 /* 一个词法单元 */
 typedef struct {
-    TokenType type;
+    TokenKind kind;
     char text[MAX_STRING_LEN + 1];
 } Token;
+
+/*
+ * 判断 s 开头是不是一个单引号，返回这个引号占的字节数：
+ *   英文单引号 '            -> 1
+ *   中文弯引号 ‘ 或 ’（UTF-8）-> 3
+ *   不是引号               -> 0
+ * cli 切分命令时也要用它，所以放在头文件里公开。
+ */
+int quoteLength(const char* s);
 
 /*
  * 词法分析：把命令字符串切成 token 序列，最后一个 token 为 TOK_END。

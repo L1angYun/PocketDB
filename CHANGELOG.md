@@ -4,6 +4,16 @@
 
 ## [未发布]
 
+### 新增
+
+- 解析层：词法分析 `tokenize`，支持中文弯引号字符串、带符号的小数、双字符运算符
+- 解析层：语法分析支持 `create/drop database`、`use`、`create/drop/info table`、`insert`、`update`（暂不含 where）
+- 解析层单元测试 `tests/test_parser.c`，`build.bat` 同时生成 `build\test_parser.exe`
+
+### 修复
+
+- `TokenType` 与 `windows.h` 中的同名定义冲突，改名为 `TokenKind`
+
 ## [0.1.0] - 2026-12-03
 
 ### 新增
