@@ -14,11 +14,15 @@
  *   - 每个对外函数开头先检查参数（指针是否为 NULL、名字是否为空、是否过长、
  *     是否只含字母数字下划线、是否已选库等）。
  *
- * 当前状态：骨架。函数体都是占位实现，待成员 A 完成。
+ * 当前状态：已实现根目录初始化、创建数据库和选择数据库；其他功能待完成。
  */
 #include "storage.h"
 
 #include <stdio.h>
+#include <direct.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
 
 /* 数据根目录，默认 data */
 static char g_dataRoot[256] = "data";
@@ -26,27 +30,111 @@ static char g_dataRoot[256] = "data";
 /* 当前选中的数据库名，空字符串表示还没有 use 任何库 */
 static char g_currentDb[MAX_NAME_LEN + 1] = "";
 
+/* setDataRoot 没有返回值，保存初始化错误，供后续操作报告。 */
+static char g_rootError[MAX_MSG_LEN] = "";
+
+/* 库名只能包含英文字母、数字和下划线，禁止路径分隔符和 ..。 */
+static bool validDatabaseName(const char* name) {
+    size_t i;
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    for (i = 0; name[i] != '\0'; i++) {
+        char c = name[i];
+        if (i >= MAX_NAME_LEN ||
+            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 根目录已存在时必须确实是文件夹；不存在时尝试创建一级目录。
+ * 自定义路径的父目录应事先存在。所有系统调用都检查返回值。 */
+static Result ensureDataRoot(void) {
+    struct _stat info;
+    if (g_rootError[0] != '\0') {
+        return makeError("%s", g_rootError);
+    }
+    if (_stat(g_dataRoot, &info) == 0) {
+        if ((info.st_mode & _S_IFMT) != _S_IFDIR) {
+            return makeError("数据根路径不是文件夹");
+        }
+        return makeOk("");
+    }
+    if (errno != ENOENT) {
+        return makeError("无法检查数据目录：%s", strerror(errno));
+    }
+    if (_mkdir(g_dataRoot) != 0) {
+        return makeError("无法创建数据目录：%s", strerror(errno));
+    }
+    return makeOk("");
+}
+
+/* 共用检查：名称合法、根目录可用、拼接后的路径没有被截断。 */
+static Result databasePath(const char* name, char* path, size_t capacity) {
+    Result result;
+    int length;
+    if (!validDatabaseName(name)) {
+        return makeError("库名须为 1~%d 个英文字母、数字或下划线", MAX_NAME_LEN);
+    }
+    result = ensureDataRoot();
+    if (!result.ok) {
+        return result;
+    }
+    length = snprintf(path, capacity, "%s/%s", g_dataRoot, name);
+    if (length < 0 || (size_t)length >= capacity) {
+        return makeError("数据库路径过长");
+    }
+    return makeOk("");
+}
+
 /* 占位实现统一使用的提示，完成后删除 */
 static Result notImplemented(const char* funcName) {
     return makeError("[存储层] %s 尚未实现", funcName);
 }
 
 void setDataRoot(const char* dir) {
-    /* 空指针或空字符串没有意义，保持默认值 */
+    Result result;
+    /* 无效输入不改变当前目录；正常设置后必须重新选择数据库。 */
     if (dir == NULL || dir[0] == '\0') {
         return;
     }
-    if (!copyString(g_dataRoot, sizeof(g_dataRoot), dir)) {
-        /* 路径太长被截断时退回默认值，避免使用错误的目录 */
-        copyString(g_dataRoot, sizeof(g_dataRoot), "data");
+    g_currentDb[0] = '\0';
+    g_rootError[0] = '\0';
+    /* 先检查长度，避免截断后误操作另一个目录。 */
+    if (strlen(dir) >= sizeof(g_dataRoot)) {
+        copyString(g_rootError, sizeof(g_rootError), "数据根目录路径过长");
+        fprintf(stderr, "%s\n", g_rootError);
+        return;
     }
-    /* TODO(A)：根目录不存在时自动创建 */
+    copyString(g_dataRoot, sizeof(g_dataRoot), dir);
+    result = ensureDataRoot();
+    if (!result.ok) {
+        copyString(g_rootError, sizeof(g_rootError), result.message);
+        fprintf(stderr, "%s\n", g_rootError);
+    }
 }
 
 Result createDatabase(const char* dbName) {
-    (void)dbName;  /* 占位：避免“未使用参数”警告，实现后删除 */
-    /* TODO(A)：检查名字合法 -> 检查是否已存在 -> _mkdir(g_dataRoot/dbName) */
-    return notImplemented("createDatabase");
+    char path[512];
+    struct _stat info;
+    Result result = databasePath(dbName, path, sizeof(path));
+    if (!result.ok) {
+        return result;
+    }
+    /* 同名文件也不能覆盖；创建数据库本身不会自动选中它。 */
+    if (_stat(path, &info) == 0) {
+        return makeError("数据库或同名路径 %s 已存在", dbName);
+    }
+    if (errno != ENOENT) {
+        return makeError("无法检查数据库路径：%s", strerror(errno));
+    }
+    if (_mkdir(path) != 0) {
+        return makeError("创建数据库失败：%s", strerror(errno));
+    }
+    return makeOk("已创建数据库 %s", dbName);
 }
 
 Result dropDatabase(const char* dbName) {
@@ -56,9 +144,23 @@ Result dropDatabase(const char* dbName) {
 }
 
 Result useDatabase(const char* dbName) {
-    (void)dbName;
-    /* TODO(A)：检查文件夹存在 -> 复制到 g_currentDb */
-    return notImplemented("useDatabase");
+    char path[512];
+    struct _stat info;
+    Result result = databasePath(dbName, path, sizeof(path));
+    if (!result.ok) {
+        return result;
+    }
+    /* 先确认目录存在，失败时保持原来的选库状态。 */
+    if (_stat(path, &info) != 0) {
+        return makeError("无法访问数据库 %s：%s", dbName, strerror(errno));
+    }
+    if ((info.st_mode & _S_IFMT) != _S_IFDIR) {
+        return makeError("数据库路径 %s 不是文件夹", dbName);
+    }
+    if (!copyString(g_currentDb, sizeof(g_currentDb), dbName)) {
+        return makeError("数据库名称过长");
+    }
+    return makeOk("已选择数据库 %s", dbName);
 }
 
 const char* currentDatabase(void) {
