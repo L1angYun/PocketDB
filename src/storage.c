@@ -14,7 +14,7 @@
  *   - 每个对外函数开头先检查参数（指针是否为 NULL、名字是否为空、是否过长、
  *     是否只含字母数字下划线、是否已选库等）。
  *
- * 当前状态：已实现根目录初始化、创建数据库和选择数据库；其他功能待完成。
+ * 当前状态：已完成数据库和空表管理；记录读写待完成。
  */
 #include "storage.h"
 
@@ -23,6 +23,20 @@
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <windows.h>
+#include <ctype.h>
+
+/* Windows 的保留设备名不能作为文件名（例如 CON、NUL、COM1）。 */
+static bool reservedName(const char* name) {
+    size_t len = strlen(name);
+    return equalsIgnoreCase(name, "con") || equalsIgnoreCase(name, "prn") ||
+        equalsIgnoreCase(name, "aux") || equalsIgnoreCase(name, "nul") ||
+        (len == 4 && name[3] >= '1' && name[3] <= '9' &&
+         ((tolower((unsigned char)name[0]) == 'c' &&
+           tolower((unsigned char)name[1]) == 'o' && tolower((unsigned char)name[2]) == 'm') ||
+          (tolower((unsigned char)name[0]) == 'l' &&
+           tolower((unsigned char)name[1]) == 'p' && tolower((unsigned char)name[2]) == 't')));
+}
 
 /* 数据根目录，默认 data */
 static char g_dataRoot[256] = "data";
@@ -47,7 +61,7 @@ static bool validDatabaseName(const char* name) {
             return false;
         }
     }
-    return true;
+    return !reservedName(name);
 }
 
 /* 根目录已存在时必须确实是文件夹；不存在时尝试创建一级目录。
@@ -88,6 +102,80 @@ static Result databasePath(const char* name, char* path, size_t capacity) {
         return makeError("数据库路径过长");
     }
     return makeOk("");
+}
+
+/* 确认是普通目录，拒绝符号链接或目录联接，避免操作到库目录之外。 */
+static bool ordinaryDirectory(const char* path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES &&
+        (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+/* 遍历一个数据库。strict 为真时拒绝非表文件和子目录。
+ * 删除分两轮：先检查所有内容，再执行删除，避免因杂项文件而误删一部分表。
+ * 操作系统在第二轮发生 I/O 错误时仍可能部分完成，调用者会收到明确错误。 */
+static Result scanTables(const char* dir, bool strict, bool erase, int* count) {
+    WIN32_FIND_DATAA entry;
+    HANDLE search;
+    char pattern[512], path[512];
+    int length;
+    DWORD error;
+    *count = 0;
+    length = snprintf(pattern, sizeof(pattern), "%s/*", dir);
+    if (length < 0 || (size_t)length >= sizeof(pattern)) return makeError("路径过长");
+    search = FindFirstFileA(pattern, &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) return makeOk("");
+        return makeError("无法遍历数据库，系统错误 %lu", (unsigned long)error);
+    }
+    do {
+        size_t n;
+        bool tableFile;
+        if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) continue;
+        n = strlen(entry.cFileName);
+        tableFile = n > 4 && equalsIgnoreCase(entry.cFileName + n - 4, ".tbl") &&
+            !(entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+        if (!tableFile) {
+            if (strict) {
+                FindClose(search);
+                return makeError("数据库中有非表文件或子目录，请先检查");
+            }
+            continue;
+        }
+        (*count)++;
+        if (erase) {
+            length = snprintf(path, sizeof(path), "%s/%s", dir, entry.cFileName);
+            if (length < 0 || (size_t)length >= sizeof(path) || remove(path) != 0) {
+                FindClose(search);
+                return makeError("删除表文件失败，数据库可能已部分删除");
+            }
+        }
+    } while (FindNextFileA(search, &entry));
+    error = GetLastError();
+    FindClose(search);
+    if (error != ERROR_NO_MORE_FILES) return makeError("遍历数据库失败");
+    return makeOk("");
+}
+
+/* 所有表操作先检查选库状态和名称，再获得当前库及表的路径。 */
+static Result tablePath(const char* name, char* path, size_t capacity, char* dir) {
+    Result result;
+    int length;
+    if (g_currentDb[0] == '\0') return makeError("请先选择数据库");
+    if (!validDatabaseName(name)) return makeError("表名不合法");
+    result = databasePath(g_currentDb, dir, 512);
+    if (!result.ok) return result;
+    if (!ordinaryDirectory(dir)) return makeError("当前数据库不存在或不是普通目录");
+    length = snprintf(path, capacity, "%s/%s.tbl", dir, name);
+    if (length < 0 || (size_t)length >= capacity) return makeError("表路径过长");
+    return makeOk("");
+}
+
+/* 文件中的 int32 明确按小端序编码，不依赖结构体布局或主机字节序。 */
+static void putHeaderInt(unsigned char* target, unsigned int value) {
+    int i;
+    for (i = 0; i < 4; i++) target[i] = (unsigned char)((value >> (8 * i)) & 255u);
 }
 
 /* 占位实现统一使用的提示，完成后删除 */
@@ -138,9 +226,19 @@ Result createDatabase(const char* dbName) {
 }
 
 Result dropDatabase(const char* dbName) {
-    (void)dbName;
-    /* TODO(A)：检查存在 -> 删除文件夹内所有 .tbl -> _rmdir -> 若是当前库则清空 g_currentDb */
-    return notImplemented("dropDatabase");
+    char path[512];
+    int count;
+    Result result = databasePath(dbName, path, sizeof(path));
+    if (!result.ok) return result;
+    if (!ordinaryDirectory(path)) return makeError("数据库不存在或不是普通目录");
+    result = scanTables(path, true, false, &count);
+    if (!result.ok) return result;
+    result = scanTables(path, true, true, &count);
+    if (!result.ok) return result;
+    if (_rmdir(path) != 0) return makeError("删除数据库目录失败：%s", strerror(errno));
+    /* Windows 路径不区分大小写，名称比较也应保持一致。 */
+    if (equalsIgnoreCase(dbName, g_currentDb)) g_currentDb[0] = '\0';
+    return makeOk("已删除数据库 %s", dbName);
 }
 
 Result useDatabase(const char* dbName) {
@@ -168,23 +266,72 @@ const char* currentDatabase(void) {
 }
 
 Result createTable(const char* tableName, const Column columns[], int columnCount) {
-    (void)tableName;
-    (void)columns;
-    (void)columnCount;
-    /* TODO(A)：按 storage.h 中的格式写出只有文件头的 .tbl 文件 */
-    return notImplemented("createTable");
+    char path[512], dir[512];
+    unsigned char header[TABLE_HEADER_SIZE] = {0};
+    HANDLE file;
+    DWORD written;
+    int i, j, count;
+    Result result;
+    /* 先验证字段数组及数量，再读取其中的元素。 */
+    if (columns == NULL || columnCount < 1 || columnCount > MAX_COLUMNS)
+        return makeError("字段数量必须为 1~%d，字段数组不能为空", MAX_COLUMNS);
+    for (i = 0; i < columnCount; i++) {
+        /* 字段名是定长数组，先确认数组范围内有结束符。 */
+        if (memchr(columns[i].name, '\0', sizeof(columns[i].name)) == NULL ||
+            !validDatabaseName(columns[i].name)) return makeError("字段名不合法");
+        if (columns[i].type != TYPE_INT && columns[i].type != TYPE_FLOAT &&
+            columns[i].type != TYPE_STRING) return makeError("字段类型不合法");
+        for (j = 0; j < i; j++)
+            if (equalsIgnoreCase(columns[i].name, columns[j].name)) return makeError("字段名重复");
+    }
+    result = tablePath(tableName, path, sizeof(path), dir);
+    if (!result.ok) return result;
+    result = scanTables(dir, false, false, &count);
+    if (!result.ok) return result;
+    if (count >= MAX_TABLES) return makeError("每个数据库最多 %d 张表", MAX_TABLES);
+    /* 先在内存构造完整文件头；未使用的槽位已经全部清零。 */
+    memcpy(header, TABLE_MAGIC, 4);
+    putHeaderInt(header + 4, TABLE_VERSION);
+    putHeaderInt(header + 8, (unsigned int)columnCount);
+    putHeaderInt(header + 12, 0);
+    for (i = 0; i < columnCount; i++) {
+        unsigned char* slot = header + 16 + i * COLUMN_SLOT_SIZE;
+        copyString((char*)slot, COLUMN_NAME_SIZE, columns[i].name);
+        putHeaderInt(slot + COLUMN_NAME_SIZE, (unsigned int)columns[i].type);
+    }
+    /* CREATE_NEW 保证同名文件不会被覆盖，即使检查后别的进程创建了文件。 */
+    file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return makeError("无法创建表（可能已存在），系统错误 %lu", (unsigned long)GetLastError());
+    if (!WriteFile(file, header, sizeof(header), &written, NULL) || written != sizeof(header)) {
+        CloseHandle(file);
+        remove(path);
+        return makeError("写入表文件头失败");
+    }
+    if (!CloseHandle(file)) return makeError("关闭表文件失败");
+    return makeOk("已创建表 %s", tableName);
 }
 
 Result dropTable(const char* tableName) {
-    (void)tableName;
-    /* TODO(A)：remove(g_dataRoot/g_currentDb/tableName.tbl) */
-    return notImplemented("dropTable");
+    char path[512], dir[512];
+    DWORD attr;
+    Result result = tablePath(tableName, path, sizeof(path), dir);
+    if (!result.ok) return result;
+    attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return makeError("表不存在或不是普通文件");
+    if (remove(path) != 0) return makeError("删除表失败：%s", strerror(errno));
+    return makeOk("已删除表 %s", tableName);
 }
 
 bool tableExists(const char* tableName) {
-    (void)tableName;
-    /* TODO(A)：判断表文件是否存在 */
-    return false;
+    char path[512], dir[512];
+    DWORD attr;
+    Result result = tablePath(tableName, path, sizeof(path), dir);
+    if (!result.ok) return false;
+    attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES &&
+        !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
 Result loadTable(const char* tableName, Table* out) {
