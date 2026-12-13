@@ -122,6 +122,93 @@ static void testInsertUpdate(void) {
     CHECK(g_cmd.where.conditionCount == 0);  /* 没有 where 表示修改全部 */
 }
 
+/* 检查 g_cmd 中第 i 个 where 条件的字段、运算符和值 */
+static bool conditionIs(int i, const char* column, CompareOp op, const char* value) {
+    const Condition* c = &g_cmd.where.conditions[i];
+    return strcmp(c->column, column) == 0 && c->op == op && strcmp(c->value.text, value) == 0;
+}
+
+static void testWhere(void) {
+    /* 每种运算符的写法和它应该解析成的枚举值 */
+    static const struct {
+        const char* sql;
+        CompareOp op;
+    } ops[] = {
+        {"delete from user where math=60", OP_EQ},
+        {"delete from user where math!=60", OP_NE},
+        {"delete from user where math<>60", OP_NE},  /* 与 != 含义相同 */
+        {"delete from user where math<60", OP_LT},
+        {"delete from user where math>60", OP_GT},
+        {"delete from user where math<=60", OP_LE},
+        {"delete from user where math>=60", OP_GE},
+    };
+    int i;
+
+    printf("\n[删除与 where 条件]\n");
+
+    CHECK(parse("delete from User"));
+    CHECK(g_cmd.type == CMD_DELETE);
+    CHECK(strcmp(g_cmd.name, "user") == 0);
+    CHECK(g_cmd.where.conditionCount == 0);  /* 没有 where 表示删除全部 */
+
+    for (i = 0; i < (int)(sizeof(ops) / sizeof(ops[0])); i++) {
+        CHECK(parse(ops[i].sql));
+        CHECK(g_cmd.where.conditionCount == 1);
+        CHECK(conditionIs(0, "math", ops[i].op, "60"));
+    }
+
+    /* 多个条件：and / or 按出现的顺序记录，个数比条件少 1 */
+    CHECK(parse("delete from user where id='1' AND math<60 or cs>=-5"));
+    CHECK(g_cmd.where.conditionCount == 3);
+    CHECK(conditionIs(0, "id", OP_EQ, "1"));
+    CHECK(g_cmd.where.conditions[0].value.quoted);
+    CHECK(conditionIs(1, "math", OP_LT, "60"));
+    CHECK(conditionIs(2, "cs", OP_GE, "-5"));
+    CHECK(g_cmd.where.logicOps[0] == LOGIC_AND);
+    CHECK(g_cmd.where.logicOps[1] == LOGIC_OR);
+
+    /* 正好 10 个条件，达到上限但没有超过 */
+    CHECK(parse("delete from t where a=1 or a=2 or a=3 or a=4 or a=5 "
+                "or a=6 or a=7 or a=8 or a=9 or a=10"));
+    CHECK(g_cmd.where.conditionCount == MAX_CONDITIONS);
+
+    CHECK(parse("update user set math=60 where id='210002'"));
+    CHECK(g_cmd.type == CMD_UPDATE);
+    CHECK(g_cmd.assignmentCount == 1);
+    CHECK(conditionIs(0, "id", OP_EQ, "210002"));
+}
+
+static void testSelect(void) {
+    printf("\n[查询]\n");
+
+    CHECK(parse("select * from user"));
+    CHECK(g_cmd.type == CMD_SELECT);
+    CHECK(strcmp(g_cmd.name, "user") == 0);
+    CHECK(g_cmd.selectAll);
+    CHECK(g_cmd.where.conditionCount == 0);
+    CHECK(!g_cmd.hasOrderBy);
+
+    CHECK(parse("select id, Name from user"));
+    CHECK(!g_cmd.selectAll);
+    CHECK(g_cmd.selectCount == 2);
+    CHECK(strcmp(g_cmd.selectColumns[0], "id") == 0);
+    CHECK(strcmp(g_cmd.selectColumns[1], "name") == 0);
+
+    /* 排序方向：不写默认升序，也可以写明 asc 或 desc */
+    CHECK(parse("select * from user order by math"));
+    CHECK(g_cmd.hasOrderBy);
+    CHECK(strcmp(g_cmd.orderColumn, "math") == 0);
+    CHECK(!g_cmd.orderDesc);
+    CHECK(parse("select * from user order by math asc"));
+    CHECK(!g_cmd.orderDesc);
+
+    /* where 和 order by 一起用 */
+    CHECK(parse("select id from user where math<60 order by cs desc"));
+    CHECK(conditionIs(0, "math", OP_LT, "60"));
+    CHECK(strcmp(g_cmd.orderColumn, "cs") == 0);
+    CHECK(g_cmd.orderDesc);
+}
+
 /* ---------------- 错误的命令：应当报错，且提示里包含关键字 ---------------- */
 
 typedef struct {
@@ -158,6 +245,21 @@ static void testErrors(void) {
         {"insert into t set a=1 b=2", "多余的内容"},  /* 漏了逗号 */
         {"insert into t set a=1, a=2", "重复赋值"},
         {"update t a=1", "关键字 set"},
+        /* where / delete / select */
+        {"delete user", "关键字 from"},              /* 少了 from */
+        {"delete from t where", "条件字段名"},       /* where 后面没有条件 */
+        {"delete from t where a 1", "比较运算符"},   /* 少了运算符 */
+        {"delete from t where a=", "一个值"},        /* 少了值 */
+        {"delete from t where a=1 and", "条件字段名"},  /* and 后面没有条件 */
+        {"delete from t where a=1 b=2", "多余的内容"},  /* 少了 and / or */
+        {"delete from t where a=1 or a=2 or a=3 or a=4 or a=5 or a=6 "
+         "or a=7 or a=8 or a=9 or a=10 or a=11", "逻辑符过多"},  /* 11 个条件，超过上限 10 */
+        {"select from t", "关键字 from"},            /* 少了要查询的字段 */
+        {"select a, from t", "关键字 from"},         /* 逗号后面少了字段 */
+        {"select * t", "关键字 from"},               /* 少了 from */
+        {"select * from t order a", "关键字 by"},    /* 少了 by */
+        {"select * from t order by", "排序字段"},    /* 少了排序字段 */
+        {"select * from t order by a where a=1", "多余的内容"},  /* where 必须在 order by 前面 */
         {"select 名字 from t", "中文请写在单引号内"},  /* 词法错误也会传过来 */
     };
     int i;
@@ -178,6 +280,8 @@ int main(void) {
     testDatabaseCommands();
     testTableCommands();
     testInsertUpdate();
+    testWhere();
+    testSelect();
     testErrors();
 
     printf("\n通过 %d 项，失败 %d 项\n", g_passed, g_failed);

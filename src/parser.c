@@ -9,8 +9,7 @@
  *   第二步 语法分析：用一个下标 pos 从左往右看这些词，按语法规则检查顺序是否正确，
  *          同时把表名、字段、条件等填进 Command 结构体。
  *
- * 当前状态：词法分析已完成；语法分析已完成 create / drop / use / info / insert / update / exit。
- *          TODO(B)：where 条件、delete、select（第 2 周）。
+ * 当前状态：词法分析和全部命令的语法分析都已完成。
  */
 #include "parser.h"
 
@@ -414,9 +413,9 @@ static bool parseAssignments(Parser* p) {
 }
 
 /*
- * 读 where 后面的条件，结果放进 *where。
- * TODO(B)：第 2 周实现。语法见 parser.h 开头，and 优先于 or 的求值由 executor 负责，
- *          这里只需要按顺序把条件和 and/or 记下来。
+ * 读 where 后面的条件：<字段> <运算符> <值> { and|or <字段> <运算符> <值> }
+ * 结果放进 *where。and 优先于 or 的求值由 executor 负责，这里只按顺序把条件和 and/or 记下来。
+ * 例：a=1 and b<2 or c>3  ->  conditions = [a=1, b<2, c>3]，logicOps = [AND, OR]
  */
 static bool parseWhere(Parser* p, WhereClause* where) {
     where->conditionCount = 0;
@@ -433,14 +432,14 @@ static bool parseWhere(Parser* p, WhereClause* where) {
         if (!expectName(p, cond->column, "条件字段名")) return false;
 
         // 2. 解析操作符（我们自己写，按从长到短的顺序判断）
-        // 注意：必须先判断 <= 和 >=，再判断 < 和 >
+        // 先后顺序不影响结果：tokenize 已经把 <= 切成一个完整的 token，不会和 < 混淆
         if (acceptSymbol(p, "=")) cond->op = OP_EQ;
-        else if (acceptSymbol(p, "!=")) cond->op = OP_NE;
+        else if (acceptSymbol(p, "!=") || acceptSymbol(p, "<>")) cond->op = OP_NE;  // 两种写法都表示不等于
         else if (acceptSymbol(p, "<=")) cond->op = OP_LE;
         else if (acceptSymbol(p, ">=")) cond->op = OP_GE;
         else if (acceptSymbol(p, "<")) cond->op = OP_LT;
         else if (acceptSymbol(p, ">")) cond->op = OP_GT;
-        else return fail(p, "无效的比较操作符");
+        else return failExpected(p, "比较运算符（= != <> < > <= >=）");
 
         // 3. 解析值
         if (!parseLiteral(p, &cond->value)) return false;
@@ -554,7 +553,7 @@ static bool parseUpdate(Parser* p) {
     return expectEnd(p);
 }
 
-/* delete from <表> [where <条件>]   TODO(B)：第 2 周实现 */
+/* delete from <表> [where <条件>]   没有 where 表示删除全部记录 */
 static bool parseDelete(Parser* p) {
     p->cmd->type = CMD_DELETE;
     
@@ -571,7 +570,7 @@ static bool parseDelete(Parser* p) {
     return expectEnd(p);
 }
 
-/* select *|<字段>, ... from <表> [where ...] [order by ...]   TODO(B)：第 2 周实现 */
+/* select *|<字段>, ... from <表> [where <条件>] [order by <字段> [asc|desc]] */
 static bool parseSelect(Parser* p) {
     p->cmd->type = CMD_SELECT;
     p->cmd->selectAll = false;
