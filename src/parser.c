@@ -419,8 +419,46 @@ static bool parseAssignments(Parser* p) {
  *          这里只需要按顺序把条件和 and/or 记下来。
  */
 static bool parseWhere(Parser* p, WhereClause* where) {
-    (void)where;
-    return fail(p, "[解析层] where 条件尚未实现");
+    where->conditionCount = 0;
+    int logicIdx = 0; // 用局部变量来记录逻辑符的数量，不用队友的结构体变量
+
+    while (true) {
+        if (where->conditionCount >= MAX_CONDITIONS) {
+            return fail(p, "条件数量超过了系统限制");
+        }
+
+        Condition* cond = &where->conditions[where->conditionCount];
+        
+        // 1. 解析字段名
+        if (!expectName(p, cond->column, "条件字段名")) return false;
+
+        // 2. 解析操作符（我们自己写，按从长到短的顺序判断）
+        // 注意：必须先判断 <= 和 >=，再判断 < 和 >
+        if (acceptSymbol(p, "=")) cond->op = OP_EQ;
+        else if (acceptSymbol(p, "!=")) cond->op = OP_NE;
+        else if (acceptSymbol(p, "<=")) cond->op = OP_LE;
+        else if (acceptSymbol(p, ">=")) cond->op = OP_GE;
+        else if (acceptSymbol(p, "<")) cond->op = OP_LT;
+        else if (acceptSymbol(p, ">")) cond->op = OP_GT;
+        else return fail(p, "无效的比较操作符");
+
+        // 3. 解析值
+        if (!parseLiteral(p, &cond->value)) return false;
+
+        where->conditionCount++;
+
+        // 4. 检查后面有没有 and / or
+        if (acceptKeyword(p, "and")) {
+            if (logicIdx >= MAX_CONDITIONS - 1) return fail(p, "逻辑符过多");
+            where->logicOps[logicIdx++] = LOGIC_AND;
+        } else if (acceptKeyword(p, "or")) {
+            if (logicIdx >= MAX_CONDITIONS - 1) return fail(p, "逻辑符过多");
+            where->logicOps[logicIdx++] = LOGIC_OR;
+        } else {
+            break; // 既不是 and 也不是 or，说明条件结束了
+        }
+    }
+    return true;
 }
 
 /* ---------------- 第四组：每种命令一个函数 ----------------
@@ -519,13 +557,62 @@ static bool parseUpdate(Parser* p) {
 /* delete from <表> [where <条件>]   TODO(B)：第 2 周实现 */
 static bool parseDelete(Parser* p) {
     p->cmd->type = CMD_DELETE;
-    return fail(p, "[解析层] delete 尚未实现");
+    
+    if (!expectKeyword(p, "from") || !expectName(p, p->cmd->name, "表名")) {
+        return false;
+    }
+
+    if (acceptKeyword(p, "where")) {
+        if (!parseWhere(p, &p->cmd->where)) {
+            return false;
+        }
+    }
+
+    return expectEnd(p);
 }
 
 /* select *|<字段>, ... from <表> [where ...] [order by ...]   TODO(B)：第 2 周实现 */
 static bool parseSelect(Parser* p) {
     p->cmd->type = CMD_SELECT;
-    return fail(p, "[解析层] select 尚未实现");
+    p->cmd->selectAll = false;
+    p->cmd->selectCount = 0;
+    p->cmd->hasOrderBy = false;
+
+    if (acceptSymbol(p, "*")) {
+        p->cmd->selectAll = true;
+    } else {
+        while (true) {
+            if (p->cmd->selectCount >= MAX_COLUMNS) return fail(p, "查询字段过多");
+            if (!expectName(p, p->cmd->selectColumns[p->cmd->selectCount], "字段名")) return false;
+            p->cmd->selectCount++;
+
+            if (!acceptSymbol(p, ",")) break;
+        }
+    }
+
+    if (!expectKeyword(p, "from") || !expectName(p, p->cmd->name, "表名")) {
+        return false;
+    }
+
+    if (acceptKeyword(p, "where")) {
+        if (!parseWhere(p, &p->cmd->where)) return false;
+    }
+
+    if (acceptKeyword(p, "order")) {
+        if (!expectKeyword(p, "by") || !expectName(p, p->cmd->orderColumn, "排序字段")) {
+            return false;
+        }
+        p->cmd->hasOrderBy = true;
+        p->cmd->orderDesc = false;
+        
+        if (acceptKeyword(p, "asc")) {
+            p->cmd->orderDesc = false;
+        } else if (acceptKeyword(p, "desc")) {
+            p->cmd->orderDesc = true;
+        }
+    }
+
+    return expectEnd(p);
 }
 
 /* ---------------- 第五组：总入口 ---------------- */
