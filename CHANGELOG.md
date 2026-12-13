@@ -7,7 +7,8 @@
 ### 新增
 
 - 解析层：词法分析 `tokenize`，支持中文弯引号字符串、带符号的小数、双字符运算符
-- 解析层：语法分析支持 `create/drop database`、`use`、`create/drop/info table`、`insert`、`update`（暂不含 where）
+- 解析层：语法分析支持 `create/drop database`、`use`、`create/drop/info table`、`insert`、`update`、`delete`、`select`，以及 `where` 条件和 `order by`
+- 命令行：支持 `--` 注释；中文弯引号内的分号不再被当作命令结束；输入结束时提示没写分号的命令
 - 解析层单元测试 `tests/test_parser.c`，`build.bat` 同时生成 `build\test_parser.exe`
 
 ### 修复

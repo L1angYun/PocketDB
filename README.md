@@ -19,7 +19,7 @@ A lightweight file-based database with a SQLite-style command-line interface, wr
 
 ## 命令
 
-以分号结尾，大小写不敏感，`[]` 表示可选。
+以分号结尾，大小写不敏感，`--` 到行尾为注释，`[]` 表示可选。
 
 ```sql
 create database <库>;    drop database <库>;    use <库>;

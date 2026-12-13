@@ -6,10 +6,10 @@
  * 处理规则：
  *   - 一条命令可以跨多行输入，直到出现分号才算结束；未结束时提示符变为 "     ...> "。
  *   - 一行里可以有多条命令，按分号依次执行。
- *   - 单引号内的分号不算命令结束（如 name='a;b'）。
+ *   - 单引号内的分号不算命令结束（如 name='a;b'），中文弯引号 ‘ ’ 也一样。
+ *   - 从 -- 到行尾是注释，直接忽略；单引号内的 -- 是普通文字（如 name='a--b'）。
  *   - 命令超过 MAX_SQL_LEN 时报错，并丢弃到下一个分号为止。
- *
- * 当前状态：骨架可用。TODO(B)：识别中文弯引号内的分号；输入结束时提示未完成的命令。
+ *   - 输入结束时如果还有没写分号的命令，不执行，只给出提示。
  */
 #include "cli.h"
 
@@ -19,16 +19,6 @@
 #include "common.h"
 #include "executor.h"
 #include "parser.h"
-
-/* 判断字符串是否全是空白字符 */
-static bool isBlank(const char* s) {
-    for (; *s != '\0'; s++) {
-        if (!isspace((unsigned char)*s)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 /*
  * 执行一条完整的命令（不含分号）。
@@ -52,10 +42,12 @@ static bool runOneCommand(const char* sql) {
 }
 
 void runShell(FILE* in, bool interactive) {
-    static char pending[MAX_SQL_LEN + 1];  /* 已读入、还没遇到分号的命令内容 */
+    static char pending[MAX_SQL_LEN + 1];  /* 已读入、还没遇到分号的命令内容（开头的空白不存） */
     char line[1024];                       /* fgets 每次读入的一段 */
     size_t len = 0;                        /* pending 当前长度 */
+    char tail[4] = "";                     /* 最近读到的 3 个字节，tail[2] 是当前字符 */
     bool inQuote = false;                  /* 当前是否处在单引号字符串内部 */
+    bool inComment = false;                /* 当前是否处在 -- 注释内部 */
     bool tooLong = false;                  /* 当前命令是否已超长 */
     bool atLineStart = true;               /* 是否在新一行的开头（决定要不要打印提示符） */
     size_t i;
@@ -68,7 +60,7 @@ void runShell(FILE* in, bool interactive) {
     while (true) {
         /* 交互模式下在行首打印提示符：新命令用主提示符，续行用次提示符 */
         if (interactive && atLineStart) {
-            printf("%s", isBlank(pending) ? "PocketDB> " : "     ...> ");
+            printf("%s", len == 0 ? "PocketDB> " : "     ...> ");
             fflush(stdout);
         }
         if (fgets(line, sizeof(line), in) == NULL) {
@@ -83,13 +75,38 @@ void runShell(FILE* in, bool interactive) {
             if (ch == '\r') {
                 continue;  /* 忽略 Windows 换行中的 '\r' */
             }
-            if (ch == '\'') {
+            /* 注释一直到行尾。换行本身不算注释，继续往下处理 */
+            if (inComment) {
+                if (ch != '\n') {
+                    continue;
+                }
+                inComment = false;
+            }
+
+            /* 记住最近 3 个字节。中文弯引号占 3 字节，可能正好被 fgets 分到两次读入，
+             * 所以不能只在 line 里往后看，要用 tail 往前看 */
+            tail[0] = tail[1];
+            tail[1] = tail[2];
+            tail[2] = ch;
+
+            /* 当前字符是英文引号，或者刚好凑齐一个弯引号：进入或离开字符串 */
+            if (quoteLength(&tail[2]) == 1 || quoteLength(tail) == 3) {
                 inQuote = !inQuote;
             }
+
+            /* 引号外连续两个减号：注释开始。第一个减号已经存进 pending 了，要退掉 */
+            if (!inQuote && ch == '-' && tail[1] == '-') {
+                if (len > 0 && pending[len - 1] == '-') {
+                    pending[--len] = '\0';
+                }
+                inComment = true;
+                continue;
+            }
+
             if (ch == ';' && !inQuote) {
                 if (tooLong) {
                     printf("错误：命令过长（超过 %d 个字符），已忽略\n", MAX_SQL_LEN);
-                } else if (!isBlank(pending)) {
+                } else if (len > 0) {
                     if (!interactive) {
                         printf("PocketDB> %s;\n", pending);  /* 脚本模式回显命令 */
                     }
@@ -103,8 +120,8 @@ void runShell(FILE* in, bool interactive) {
                 tooLong = false;
                 continue;
             }
-            /* 换行在命令开头没有意义，跳过；在命令中间保留，避免跨行的单词粘在一起 */
-            if (ch == '\n' && len == 0) {
+            /* 空白在命令开头没有意义，跳过；在命令中间保留，避免跨行的单词粘在一起 */
+            if (len == 0 && isspace((unsigned char)ch)) {
                 continue;
             }
             /* 追加字符前检查长度，防止越界 */
@@ -115,5 +132,12 @@ void runShell(FILE* in, bool interactive) {
                 tooLong = true;
             }
         }
+    }
+
+    /* 输入结束了，但最后一条命令还没等到分号：不执行，提醒用户 */
+    if (len > 0) {
+        trimInPlace(pending);
+        printf("%s错误：最后一条命令没有以分号结尾%s，未执行：%s\n", interactive ? "\n" : "",
+               inQuote ? "（单引号没有配对）" : "", pending);
     }
 }
