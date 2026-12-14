@@ -14,12 +14,13 @@
  *   - 每个对外函数开头先检查参数（指针是否为 NULL、名字是否为空、是否过长、
  *     是否只含字母数字下划线、是否已选库等）。
  *
- * 当前状态：已完成数据库和空表管理；记录读写待完成。
+ * 当前状态：已完成数据库和空表管理；支持表记录读取、保存和追加。
  */
 #include "storage.h"
 
 #include <stdio.h>
 #include <direct.h>
+#include <io.h>
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -178,11 +179,6 @@ static void putHeaderInt(unsigned char* target, unsigned int value) {
     for (i = 0; i < 4; i++) target[i] = (unsigned char)((value >> (8 * i)) & 255u);
 }
 
-/* 占位实现统一使用的提示，完成后删除 */
-static Result notImplemented(const char* funcName) {
-    return makeError("[存储层] %s 尚未实现", funcName);
-}
-
 void setDataRoot(const char* dir) {
     Result result;
     /* 无效输入不改变当前目录；正常设置后必须重新选择数据库。 */
@@ -334,22 +330,172 @@ bool tableExists(const char* tableName) {
         !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
+/* 文件头单独保存，追加时无需在内存里展开整张表。
+ * Windows MinGW 的 int 和 double 分别是小端 4 和 8 字节。 */
+_Static_assert(sizeof(int) == 4 && sizeof(double) == 8, "unsupported numeric format");
+typedef struct {
+    Column cols[MAX_COLUMNS];
+    int fields, rows, width;
+} Schema;
+
+/* 读取前检查文件长度，防止损坏的计数导致越界或读到半条记录。 */
+static bool readSchema(FILE* f, Schema* s) {
+    unsigned char h[TABLE_HEADER_SIZE];
+    int version, i, j;
+    if (fread(h, 1, sizeof(h), f) != sizeof(h) || memcmp(h, TABLE_MAGIC, 4)) return false;
+    memcpy(&version, h + 4, 4);
+    memcpy(&s->fields, h + 8, 4);
+    memcpy(&s->rows, h + 12, 4);
+    if (version != TABLE_VERSION || s->fields < 1 || s->fields > MAX_COLUMNS ||
+        s->rows < 0 || s->rows > MAX_RECORDS) return false;
+    s->width = 0;
+    for (i = 0; i < s->fields; i++) {
+        const unsigned char* slot = h + 16 + i * COLUMN_SLOT_SIZE;
+        int type;
+        /* 字段名必须在槽位内结束，不能读入后面的类型字节。 */
+        if (!memchr(slot, 0, COLUMN_NAME_SIZE) || !validDatabaseName((const char*)slot)) return false;
+        copyString(s->cols[i].name, COLUMN_NAME_SIZE, (const char*)slot);
+        for (j = 0; j < i; j++)
+            if (equalsIgnoreCase(s->cols[j].name, s->cols[i].name)) return false;
+        memcpy(&type, slot + COLUMN_NAME_SIZE, 4);
+        if (type != TYPE_INT && type != TYPE_FLOAT && type != TYPE_STRING) return false;
+        s->cols[i].type = (ColumnType)type;
+        s->width += type == TYPE_INT ? 4 : type == TYPE_FLOAT ? 8 : STRING_FIELD_SIZE;
+    }
+    return fseek(f, 0, SEEK_END) == 0 && ftell(f) == TABLE_HEADER_SIZE + s->rows * s->width &&
+           fseek(f, TABLE_HEADER_SIZE, SEEK_SET) == 0;
+}
+
+/* 只写每列实际使用的成员，不能直接写带有填充字节的 Record。 */
+static bool writeRow(FILE* f, const Schema* s, const Record* row) {
+    int i;
+    for (i = 0; i < s->fields; i++) {
+        const Value* v = &row->values[i];
+        if (v->type != s->cols[i].type) return false;
+        if (v->type == TYPE_INT) {
+            if (fwrite(&v->intVal, 4, 1, f) != 1) return false;
+        } else if (v->type == TYPE_FLOAT) {
+            if (fwrite(&v->floatVal, 8, 1, f) != 1) return false;
+        } else {
+            /* 写满一个固定长度的槽位，字符串末尾补零。 */
+            char str[STRING_FIELD_SIZE] = {0};
+            if (!memchr(v->strVal, 0, sizeof(v->strVal))) return false;
+            copyString(str, sizeof(str), v->strVal);
+            if (fwrite(str, sizeof(str), 1, f) != 1) return false;
+        }
+    }
+    return true;
+}
+
+/* 读取时恢复每个值的类型，供执行层比较和排序。 */
 Result loadTable(const char* tableName, Table* out) {
-    (void)tableName;
-    (void)out;
-    /* TODO(A)：读文件头（校验魔数和版本）-> 读字段定义 -> 逐条逐字段读记录 */
-    return notImplemented("loadTable");
+    char path[512], dir[512];
+    Schema s;
+    FILE* f;
+    int i, j;
+    Result result;
+    if (!out) return makeError("输出表为空");
+    result = tablePath(tableName, path, sizeof(path), dir);
+    if (!result.ok) return result;
+    if (!tableExists(tableName)) return makeError("表不存在");
+    f = fopen(path, "rb");
+    if (!f) return makeError("无法打开表");
+    if (!readSchema(f, &s)) {
+        fclose(f);
+        return makeError("表文件头或长度错误");
+    }
+    /* 先清空记录数，完整读取成功后才公布实际条数。 */
+    out->recordCount = 0;
+    out->columnCount = s.fields;
+    copyString(out->name, sizeof(out->name), tableName);
+    for (j = 0; j < s.fields; j++) out->columns[j] = s.cols[j];
+    for (i = 0; i < s.rows; i++) {
+        for (j = 0; j < s.fields; j++) {
+            Value* v = &out->records[i].values[j];
+            v->type = s.cols[j].type;
+            if (v->type == TYPE_INT) {
+                if (fread(&v->intVal, 4, 1, f) != 1) goto invalid;
+            } else if (v->type == TYPE_FLOAT) {
+                if (fread(&v->floatVal, 8, 1, f) != 1) goto invalid;
+            } else if (fread(v->strVal, STRING_FIELD_SIZE, 1, f) != 1 ||
+                       !memchr(v->strVal, 0, STRING_FIELD_SIZE)) goto invalid;
+        }
+    }
+    if (fclose(f)) return makeError("关闭表失败");
+    out->recordCount = s.rows;
+    return makeOk("");
+invalid:
+    fclose(f);
+    return makeError("记录损坏或读取失败");
 }
 
+/* 修改和删除只改变记录，保留原字段定义。先写临时文件，成功后再替换。 */
 Result saveTable(const Table* table) {
-    (void)table;
-    /* TODO(A)：以 "wb" 打开，重写文件头和全部记录 */
-    return notImplemented("saveTable");
+    char path[512], dir[512], temp[512];
+    unsigned char header[TABLE_HEADER_SIZE];
+    Schema s;
+    int i;
+    FILE* f;
+    bool ok;
+    Result result;
+    if (!table || !memchr(table->name, 0, sizeof(table->name)) ||
+        table->recordCount < 0 || table->recordCount > MAX_RECORDS) return makeError("表参数错误");
+    result = tablePath(table->name, path, sizeof(path), dir);
+    if (!result.ok) return result;
+    if (!tableExists(table->name)) return makeError("表不存在");
+    f = fopen(path, "rb");
+    if (!f) return makeError("无法读取原表");
+    ok = readSchema(f, &s) && fseek(f, 0, SEEK_SET) == 0 &&
+         fread(header, sizeof(header), 1, f) == 1;
+    if (fclose(f) || !ok || s.fields != table->columnCount) return makeError("原表结构错误");
+    for (i = 0; i < s.fields; i++) {
+        if (s.cols[i].type != table->columns[i].type ||
+            strncmp(s.cols[i].name, table->columns[i].name, COLUMN_NAME_SIZE))
+            return makeError("字段与原表不一致");
+    }
+    /* 临时文件放在同一个数据库目录，避免跨磁盘替换。 */
+    if (!GetTempFileNameA(dir, "pdb", 0, temp)) return makeError("无法创建临时文件");
+    f = fopen(temp, "wb");
+    putHeaderInt(header + 12, (unsigned int)table->recordCount);
+    ok = f && fwrite(header, sizeof(header), 1, f) == 1;
+    for (i = 0; ok && i < table->recordCount; i++) ok = writeRow(f, &s, &table->records[i]);
+    if (f && fclose(f)) ok = false;
+    if (!ok || !MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING)) {
+        remove(temp);
+        return makeError("保存失败，请检查记录类型和文件权限");
+    }
+    return makeOk("");
 }
 
+/* 先追加完整记录，再更新偏移 12 的记录数。失败时尝试恢复原长度和计数。 */
 Result appendRecord(const char* tableName, const Record* record) {
-    (void)tableName;
-    (void)record;
-    /* TODO(A)：以 "r+b" 打开 -> 读 recordCount -> fseek 到末尾写记录 -> 回写 recordCount+1 */
-    return notImplemented("appendRecord");
+    char path[512], dir[512];
+    Schema s;
+    FILE* f;
+    long end;
+    int next;
+    Result result;
+    if (!record) return makeError("记录为空");
+    result = tablePath(tableName, path, sizeof(path), dir);
+    if (!result.ok) return result;
+    if (!tableExists(tableName)) return makeError("表不存在");
+    f = fopen(path, "r+b");
+    if (!f) return makeError("无法打开表");
+    if (!readSchema(f, &s) || s.rows >= MAX_RECORDS) {
+        fclose(f);
+        return makeError("表格式错误或记录数已达上限");
+    }
+    end = TABLE_HEADER_SIZE + s.rows * s.width;
+    next = s.rows + 1;
+    if (fseek(f, end, SEEK_SET) || !writeRow(f, &s, record) || fflush(f) ||
+        fseek(f, 12, SEEK_SET) || fwrite(&next, 4, 1, f) != 1 || fflush(f)) {
+        bool restored;
+        clearerr(f);
+        restored = fseek(f, 12, SEEK_SET) == 0 && fwrite(&s.rows, 4, 1, f) == 1 &&
+                   fflush(f) == 0 && _chsize(_fileno(f), end) == 0;
+        fclose(f);
+        return makeError(restored ? "追加失败，已恢复原表" : "追加失败，请检查表文件");
+    }
+    if (fclose(f)) return makeError("关闭表失败");
+    return makeOk("");
 }
