@@ -58,6 +58,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    /* 告诉存储层把数据放在哪里，必须在执行任何命令之前调用 */
     setDataRoot(dataDir);
 
     if (scriptFile == NULL) {
@@ -67,6 +68,7 @@ int main(int argc, char* argv[]) {
     } else {
         /* 脚本模式 */
         fin = fopen(scriptFile, "r");
+        /* 文件不存在或没有权限时 fopen 返回 NULL，不检查就使用会崩溃 */
         if (fin == NULL) {
             printf("无法打开脚本文件：%s\n", scriptFile);
             return 1;

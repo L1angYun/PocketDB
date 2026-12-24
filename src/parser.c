@@ -22,6 +22,7 @@
  *                              词法分析
  * ======================================================================== */
 
+/* 说明见 parser.h。返回长度而不是 true/false，是因为两种引号字节数不同，调用者要靠它跳过引号 */
 int quoteLength(const char* s) {
     if (s == NULL) {
         return 0;
@@ -50,6 +51,7 @@ static bool startsNumber(const char* s) {
     if (s[0] == '.' && isdigit((unsigned char)s[1])) {
         return true;
     }
+    /* 正负号后面必须紧跟数字，单独一个 - 或 + 不算数字 */
     if (s[0] == '-' || s[0] == '+') {
         return isdigit((unsigned char)s[1]) || (s[1] == '.' && isdigit((unsigned char)s[2]));
     }
@@ -80,6 +82,10 @@ static bool addToken(Token tokens[], int* count, int maxTokens, TokenKind kind,
     return true;
 }
 
+/*
+ * 词法分析的主体是一个大循环：每一轮看当前字符属于哪一类，切出一个完整的 token，
+ * 再把 i 移到它的后面。七类情况用 continue 隔开，走到最后一类说明字符不认识。
+ */
 int tokenize(const char* sql, Token tokens[], int maxTokens, char err[MAX_MSG_LEN]) {
     int count = 0;  /* 已切出的 token 个数 */
     size_t i = 0;   /* 当前扫描到 sql 的第几个字节 */
@@ -118,7 +124,7 @@ int tokenize(const char* sql, Token tokens[], int maxTokens, char err[MAX_MSG_LE
 
         /* 3. 数字：可选正负号 + 数字，最多一个小数点 */
         if (startsNumber(sql + i)) {
-            bool seenDot = false;
+            bool seenDot = false;  /* 是否已经遇到过小数点，用来保证最多只有一个 */
             if (sql[i] == '-' || sql[i] == '+') {
                 i++;
             }
@@ -146,8 +152,9 @@ int tokenize(const char* sql, Token tokens[], int maxTokens, char err[MAX_MSG_LE
         q = quoteLength(sql + i);
         if (q > 0) {
             size_t contentStart = i + (size_t)q;  /* 跳过开头的引号 */
-            int closeLen = 0;
+            int closeLen = 0;                     /* 结尾引号占的字节数 */
             i = contentStart;
+            /* 一直往后找，直到遇到引号（英文、中文都可以），或者命令结束 */
             while (sql[i] != '\0' && (closeLen = quoteLength(sql + i)) == 0) {
                 i++;
             }
@@ -355,6 +362,7 @@ static bool expectEnd(Parser* p) {
  */
 static bool parseLiteral(Parser* p, Literal* lit) {
     const Token* t = current(p);
+    /* 不带引号的单词不算值，所以 name=liming 会报错，必须写成 name='liming' */
     if (t->kind != TOK_NUMBER && t->kind != TOK_STRING) {
         return failExpected(p, "一个值（数字或单引号字符串）");
     }
@@ -419,34 +427,38 @@ static bool parseAssignments(Parser* p) {
  */
 static bool parseWhere(Parser* p, WhereClause* where) {
     where->conditionCount = 0;
-    int logicIdx = 0; // 用局部变量来记录逻辑符的数量，不用队友的结构体变量
+    int logicIdx = 0;  /* 已经记下几个 and/or，也是下一个要写入 logicOps 的位置 */
 
+    /* 每一轮读一个条件。读完如果后面是 and/or，就再来一轮 */
     while (true) {
+        /* 写数组之前先检查还有没有空位，防止越界 */
         if (where->conditionCount >= MAX_CONDITIONS) {
             return fail(p, "条件数量超过了系统限制");
         }
 
+        /* cond 指向数组里的下一个空位，下面直接往里填 */
         Condition* cond = &where->conditions[where->conditionCount];
         
-        // 1. 解析字段名
+        /* 1. 字段名。字段是否真的存在由 executor 检查，parser 不知道表结构 */
         if (!expectName(p, cond->column, "条件字段名")) return false;
 
-        // 2. 解析操作符（我们自己写，按从长到短的顺序判断）
-        // 先后顺序不影响结果：tokenize 已经把 <= 切成一个完整的 token，不会和 < 混淆
+        /* 2. 比较运算符：把符号文字转成枚举，executor 就不用再比较字符串。
+         *    判断的先后顺序不影响结果：tokenize 已经把 <= 切成一个完整的 token，不会和 < 混淆 */
         if (acceptSymbol(p, "=")) cond->op = OP_EQ;
-        else if (acceptSymbol(p, "!=") || acceptSymbol(p, "<>")) cond->op = OP_NE;  // 两种写法都表示不等于
+        else if (acceptSymbol(p, "!=") || acceptSymbol(p, "<>")) cond->op = OP_NE;  /* 两种写法都表示不等于 */
         else if (acceptSymbol(p, "<=")) cond->op = OP_LE;
         else if (acceptSymbol(p, ">=")) cond->op = OP_GE;
         else if (acceptSymbol(p, "<")) cond->op = OP_LT;
         else if (acceptSymbol(p, ">")) cond->op = OP_GT;
         else return failExpected(p, "比较运算符（= != <> < > <= >=）");
 
-        // 3. 解析值
+        /* 3. 值 */
         if (!parseLiteral(p, &cond->value)) return false;
 
+        /* 三部分都读成功了，这个条件才算数 */
         where->conditionCount++;
 
-        // 4. 检查后面有没有 and / or
+        /* 4. 看后面有没有 and / or。n 个条件之间最多有 n-1 个连接词，所以上限是 MAX_CONDITIONS - 1 */
         if (acceptKeyword(p, "and")) {
             if (logicIdx >= MAX_CONDITIONS - 1) return fail(p, "逻辑符过多");
             where->logicOps[logicIdx++] = LOGIC_AND;
@@ -454,7 +466,7 @@ static bool parseWhere(Parser* p, WhereClause* where) {
             if (logicIdx >= MAX_CONDITIONS - 1) return fail(p, "逻辑符过多");
             where->logicOps[logicIdx++] = LOGIC_OR;
         } else {
-            break; // 既不是 and 也不是 or，说明条件结束了
+            break;  /* 既不是 and 也不是 or，说明条件结束了 */
         }
     }
     return true;
@@ -557,10 +569,12 @@ static bool parseUpdate(Parser* p) {
 static bool parseDelete(Parser* p) {
     p->cmd->type = CMD_DELETE;
     
+    /* from <表> 必须有。|| 有短路效果：前一个失败了，后一个就不会执行 */
     if (!expectKeyword(p, "from") || !expectName(p, p->cmd->name, "表名")) {
         return false;
     }
 
+    /* where 可有可无，所以用 accept 而不是 expect */
     if (acceptKeyword(p, "where")) {
         if (!parseWhere(p, &p->cmd->where)) {
             return false;
@@ -577,32 +591,37 @@ static bool parseSelect(Parser* p) {
     p->cmd->selectCount = 0;
     p->cmd->hasOrderBy = false;
 
+    /* 1. 要显示哪些字段：* 表示全部，否则是用逗号隔开的字段名 */
     if (acceptSymbol(p, "*")) {
         p->cmd->selectAll = true;
     } else {
         while (true) {
+            /* 先检查空位，再把字段名写进 selectColumns 的下一格 */
             if (p->cmd->selectCount >= MAX_COLUMNS) return fail(p, "查询字段过多");
             if (!expectName(p, p->cmd->selectColumns[p->cmd->selectCount], "字段名")) return false;
             p->cmd->selectCount++;
 
-            if (!acceptSymbol(p, ",")) break;
+            if (!acceptSymbol(p, ",")) break;  /* 没有逗号，说明字段列表结束 */
         }
     }
 
+    /* 2. 从哪张表查，必须有 */
     if (!expectKeyword(p, "from") || !expectName(p, p->cmd->name, "表名")) {
         return false;
     }
 
+    /* 3. 筛选条件，可有可无 */
     if (acceptKeyword(p, "where")) {
         if (!parseWhere(p, &p->cmd->where)) return false;
     }
 
+    /* 4. 排序，可有可无。order 和 by 是两个词，有了 order 就必须有 by */
     if (acceptKeyword(p, "order")) {
         if (!expectKeyword(p, "by") || !expectName(p, p->cmd->orderColumn, "排序字段")) {
             return false;
         }
         p->cmd->hasOrderBy = true;
-        p->cmd->orderDesc = false;
+        p->cmd->orderDesc = false;  /* 不写方向时默认升序 */
         
         if (acceptKeyword(p, "asc")) {
             p->cmd->orderDesc = false;
