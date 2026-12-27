@@ -3,10 +3,10 @@
  * 模块  ：存储层（负责人：成员 A）
  * 功能  ：实现 storage.h 中声明的数据库目录管理和表文件读写。
  *
- * 实现提示：
- *   - 目录操作：<direct.h> 的 _mkdir / _rmdir；遍历目录用 <io.h> 的
- *     _findfirst / _findnext / _findclose；删除文件用 remove；
- *     判断文件或目录是否存在用 <io.h> 的 _access(path, 0) == 0。
+ * 存储层实现说明
+ *   - 创建和移除目录使用 _mkdir 和 _rmdir，检查目录类型使用 _stat 和 GetFileAttributesA。
+ *     扫描库目录时用 FindFirstFileA 和 FindNextFileA 枚举文件，最后调用 FindClose。
+ *     删库时先检查目录内容，再用 remove 删除普通表文件。
  *   - 二进制读写：fopen(path, "rb" / "wb" / "r+b") + fread / fwrite / fseek / fclose，
  *     每次 fopen 之后都要判断返回值是否为 NULL。
  *   - 路径拼接用 snprintf(path, sizeof(path), "%s/%s/%s.tbl", root, db, table)，
@@ -32,7 +32,7 @@ static bool reservedName(const char* name) {  /* 只用于落到磁盘上的库�
     size_t len = strlen(name);  /* 设备名按完整名称匹配，不限制前缀 */
     return equalsIgnoreCase(name, "con") || equalsIgnoreCase(name, "prn") ||
         equalsIgnoreCase(name, "aux") || equalsIgnoreCase(name, "nul") ||
-        (len == 4 && name[3] >= '1' && name[3] <= '9' &&  /* 数字后缀只覆盖 */
+        (len == 4 && name[3] >= '1' && name[3] <= '9' &&  /* COM 和 LPT 只保留数字后缀 1 到 9，不能误拒绝 COM10。 */
          ((tolower((unsigned char)name[0]) == 'c' &&
            tolower((unsigned char)name[1]) == 'o' && tolower((unsigned char)name[2]) == 'm') ||
           (tolower((unsigned char)name[0]) == 'l' &&
@@ -103,7 +103,7 @@ static Result databasePath(const char* name, char* path, size_t capacity) {
     if (!result.ok) {
         return result;
     }
-    length = snprintf(path, capacity, "%s/%s", g_dataRoot, name);  /* 例如 */
+    length = snprintf(path, capacity, "%s/%s", g_dataRoot, name);  /* 默认根目录下的 school 库对应 data/school。 */
     if (length < 0 || (size_t)length >= capacity) {  /* 等于容量时已没有结束符的位置 */
         return makeError("数据库路径过长");
     }
@@ -122,7 +122,7 @@ static bool ordinaryDirectory(const char* path) {
  * 操作系统在第二轮发生 I/O 错误时仍可能部分完成，调用者会收到明确错误。 */
 static Result scanTables(const char* dir, bool strict, bool erase, int* count) {
     WIN32_FIND_DATAA entry;  /* 保存本次匹配的文件名及属性 */
-    HANDLE search;  /* 必须用 */
+    HANDLE search;  /* 目录搜索句柄由 FindFirstFileA 返回，遍历结束用 FindClose 释放。 */
     char pattern[512], path[512];  /* 通配模式与实际要删除的路径分开 */
     int length;
     DWORD error;
@@ -135,7 +135,7 @@ static Result scanTables(const char* dir, bool strict, bool erase, int* count) {
         if (error == ERROR_FILE_NOT_FOUND) return makeOk("");  /* 空目录允许删除 */
         return makeError("无法遍历数据库，系统错误 %lu", (unsigned long)error);
     }
-    do {  /* 首个结果已由 */
+    do {  /* FindFirstFileA 已返回第一项，先处理它再查找下一项。 */
         size_t n;
         bool tableFile;
         if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) continue;  /* 排除当前目录和父目录 */
@@ -195,7 +195,7 @@ void setDataRoot(const char* dir) {
     /* 先检查长度，避免截断后误操作另一个目录。 */
     if (strlen(dir) >= sizeof(g_dataRoot)) {  /* 容量包含字符串结束符 */
         copyString(g_rootError, sizeof(g_rootError), "数据根目录路径过长");
-        fprintf(stderr, "%s\n", g_rootError);  /* 初始化没有 */
+        fprintf(stderr, "%s\n", g_rootError);  /* setDataRoot 无返回值，立即打印错误并保留原因供后续操作查询。 */
         return;
     }
     copyString(g_dataRoot, sizeof(g_dataRoot), dir);
@@ -341,7 +341,7 @@ bool tableExists(const char* tableName) {
 _Static_assert(sizeof(int) == 4 && sizeof(double) == 8, "unsupported numeric format");
 typedef struct {
     Column cols[MAX_COLUMNS];  /* 字段顺序决定磁盘记录顺序 */
-    int fields, rows, width;  /* width */
+    int fields, rows, width;  /* fields 为列数，rows 为记录数，width 为每条记录在文件中占用的字节数。 */
 } Schema;
 
 /* 读取前检查文件长度，防止损坏的计数导致越界或读到半条记录。 */
@@ -354,7 +354,7 @@ static bool readSchema(FILE* f, Schema* s) {
     memcpy(&s->rows, h + 12, 4);  /* 有效记录不超过一千条 */
     if (version != TABLE_VERSION || s->fields < 1 || s->fields > MAX_COLUMNS ||
         s->rows < 0 || s->rows > MAX_RECORDS) return false;
-    s->width = 0;  /* 按实际列类型累加，不能使用 */
+    s->width = 0;  /* 按列类型累加实际宽度，不能用包含未使用列和填充字节的 sizeof(Record)。 */
     for (i = 0; i < s->fields; i++) {
         const unsigned char* slot = h + 16 + i * COLUMN_SLOT_SIZE;
         int type;
@@ -494,7 +494,7 @@ Result appendRecord(const char* tableName, const Record* record) {
     end = TABLE_HEADER_SIZE + s.rows * s.width;  /* 原文件末尾就是下一条记录的起点 */
     next = s.rows + 1;
     if (fseek(f, end, SEEK_SET) || !writeRow(f, &s, record) || fflush(f) ||
-        fseek(f, 12, SEEK_SET) || fwrite(&next, 4, 1, f) != 1 || fflush(f)) {  /* 偏移 */
+        fseek(f, 12, SEEK_SET) || fwrite(&next, 4, 1, f) != 1 || fflush(f)) {  /* 偏移 12 处是记录数，整行写入并刷新后才更新它。 */
         bool restored;
         clearerr(f);  /* 清除错误标志后尝试恢复 */
         restored = fseek(f, 12, SEEK_SET) == 0 && fwrite(&s.rows, 4, 1, f) == 1 &&
